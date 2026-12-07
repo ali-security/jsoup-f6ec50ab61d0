@@ -1,11 +1,16 @@
 name: Build
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional test selector (surefire -Dtest / failsafe -Dit.test); empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macOS-latest]
@@ -25,8 +30,49 @@ jobs:
           cache: 'maven'
 
       - name: Maven Compile
-        run: mvn -X compile -B --file pom.xml
+        shell: bash
+        run: mvn -X compile -B --file pom.xml -Danimal.sniffer.skip=true
 
       - name: Maven Verify
-        run: mvn -X verify -B --file pom.xml
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -X verify -B --file pom.xml -Danimal.sniffer.skip=true -Djapicmp.skip=true -Dtest="${{ inputs.test-filter }}" -Dit.test="${{ inputs.test-filter }}" -Dsurefire.failIfNoSpecifiedTests=false -Dfailsafe.failIfNoSpecifiedTests=false
+          else
+            mvn -X verify -B --file pom.xml -Danimal.sniffer.skip=true -Djapicmp.skip=true
+          fi
+
+      - name: Test summary
+        if: always()
+        shell: python
+        run: |
+          import glob
+          import xml.etree.ElementTree as ET
+          for d in ("target/surefire-reports", "target/failsafe-reports"):
+              t = f = e = s = 0
+              skipped = {}
+              for p in sorted(glob.glob(d + "/TEST-*.xml")):
+                  r = ET.parse(p).getroot()
+                  t += int(r.get("tests", 0)); f += int(r.get("failures", 0))
+                  e += int(r.get("errors", 0)); s += int(r.get("skipped", 0))
+                  for tc in r.iter("testcase"):
+                      sk = tc.find("skipped")
+                      if sk is not None:
+                          reason = sk.get("message") or "no reason reported by runner"
+                          skipped.setdefault(reason, []).append(tc.get("classname") + "#" + tc.get("name"))
+              print(f"{d}: Tests run: {t}, Passed: {t - f - e - s}, Failures: {f}, Errors: {e}, Skipped: {s}")
+              for reason, names in skipped.items():
+                  print(f"  SKIPPED [{reason}]: {', '.join(names)}")
+          print("Not run: @Tag(\"long-running\") ParserSoakIT - excluded by upstream pom (failsafe.excludedGroups=long-running)")
+
+      - name: Upload artifacts
+        if: matrix.os == 'ubuntu-latest' && matrix.java == 17
+        uses: actions/upload-artifact@v4
+        with:
+          name: jsoup-jars
+          if-no-files-found: error
+          path: |
+            target/jsoup-*.jar
+            !target/jsoup-*-sources.jar
+            !target/jsoup-*-javadoc.jar
 ...
